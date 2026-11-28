@@ -17,6 +17,7 @@ import financialplansRouter        from './endpoints/financialplans'
 import financialstatementRouter    from './endpoints/financialstatement'
 import measureRouter               from './endpoints/measure'
 import merchandiseRouter           from './endpoints/merchandise'
+import observationRouter           from './endpoints/observation'
 import orderpurchaseRouter         from './endpoints/orderpurchase'
 import ordersaleRouter             from './endpoints/ordersale'
 import orderserviceRouter          from './endpoints/orderservice'
@@ -64,6 +65,7 @@ router.use(financialplansRouter)
 router.use(financialstatementRouter)
 router.use(measureRouter)
 router.use(merchandiseRouter)
+router.use(observationRouter)
 router.use(orderpurchaseRouter)
 router.use(ordersaleRouter)
 router.use(orderserviceRouter)
