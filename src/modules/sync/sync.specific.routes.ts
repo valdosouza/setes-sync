@@ -33,6 +33,7 @@ import salesmanRouter from './endpoints/salesman'
 import stockbalanceRouter          from './endpoints/stockbalance'
 import stocklistRouter             from './endpoints/stocklist'
 import stockstatementRouter        from './endpoints/stockstatement'
+import taxruleRouter               from './endpoints/taxrule'
 import userRouter                  from './endpoints/user'
 import synckeyRouter               from './endpoints/synckey'
 
@@ -81,6 +82,7 @@ router.use(salesmanRouter)
 router.use(stockbalanceRouter)
 router.use(stocklistRouter)
 router.use(stockstatementRouter)
+router.use(taxruleRouter)
 router.use(userRouter)
 
 export default router
