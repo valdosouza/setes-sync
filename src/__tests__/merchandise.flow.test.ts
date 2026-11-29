@@ -7,7 +7,7 @@
 
 type Ev = { conn: number; kind: string; sql?: string; params?: unknown[] }
 const mockEvents: Ev[] = []
-const mockState = { categorySynced: true, catalogExists: false, connSeq: 0, open: 0, maxOpen: 0 }
+const mockState = { categorySynced: true, catalogExists: false, productExists: false, connSeq: 0, open: 0, maxOpen: 0 }
 
 function mockConn() {
   const id = ++mockState.connSeq
@@ -21,6 +21,7 @@ function mockConn() {
       if (/SELECT id, deleted FROM setes_central/.test(sql)) return [[]]
       if (/MAX\(id\)/.test(sql)) return [[{ nextId: 10 + id }]]
       if (/FROM `[^`]+`\.tb_category/.test(sql)) return [mockState.categorySynced ? [{ id: 12 }] : []]
+      if (/SELECT id FROM tb_product/.test(sql)) return [mockState.productExists ? [{ id: 501 }] : []]
       return [[]]
     }),
     beginTransaction: jest.fn(async () => push('begin')),
@@ -61,6 +62,7 @@ beforeEach(() => {
   mockEvents.length = 0
   mockState.categorySynced = true
   mockState.catalogExists = false
+  mockState.productExists = false
   mockState.connSeq = 0
   mockState.open = 0
   mockState.maxOpen = 0
@@ -132,5 +134,67 @@ describe('/merchandise — ordem do catálogo central (D-SY10)', () => {
     const dedupe = mockEvents.find(e => e.conn === lockMeasure.conn && /SELECT id, deleted FROM setes_central/.test(e.sql ?? ''))
     expect(dedupe?.sql).toMatch(/`abbreviation`/)
     expect(dedupe?.params).toEqual(['UND'])
+  })
+})
+
+/**
+ * Natureza do produto (D2 revista pela ERP-DESKTOP-SINCRONIZADOR#8, PROD.E6.P1):
+ * o /merchandise aceita 'P', 'M' e 'C' (consumo segue o caminho do M e continua
+ * 'C' na web) e grava o kind como veio; fora disso, 422 KIND_NOT_ALLOWED antes de
+ * qualquer efeito (sem catálogo central, sem conexão de transação).
+ */
+describe('/merchandise — natureza do produto (P, M e C)', () => {
+  const withKind = (product: Record<string, unknown>, merchandise: Record<string, unknown> = { nameBrand: 'ACME' }) => ({
+    id: 501,
+    product: { description: 'PARAFUSO 6MM', categoryId: 12, ...product },
+    merchandise,
+    stock: { namePackage: 'CAIXA', measureAbbreviation: 'UND' },
+  })
+  const PRODUCT_WRITE = { INSERT: /^\s*INSERT INTO tb_product\b/, UPDATE: /^\s*UPDATE tb_product\b/ }
+  const productWrite = (verb: 'INSERT' | 'UPDATE') =>
+    mockEvents.find(e => e.kind === 'query' && PRODUCT_WRITE[verb].test(e.sql ?? ''))
+
+  it.each(['P', 'M', 'C'])("kind '%s': 200 e o INSERT em tb_product leva o kind como veio", async (kind) => {
+    mockState.catalogExists = true
+    const res = await post(`k-kind-ins-${kind}`, withKind({ kind }))
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ ok: true, id: 501 })
+    const insert = productWrite('INSERT')
+    expect(insert).toBeDefined()
+    expect(insert!.params?.[2]).toBe(kind)
+  })
+
+  it("produto já existente que chega como 'C': o UPDATE leva 'C'", async () => {
+    mockState.catalogExists = true
+    mockState.productExists = true
+    const res = await post('k-kind-upd-C', withKind({ kind: 'C' }))
+    expect(res.status).toBe(200)
+    expect(productWrite('INSERT')).toBeUndefined()
+    const update = productWrite('UPDATE')
+    expect(update).toBeDefined()
+    expect(update!.params?.[0]).toBe('C')
+  })
+
+  it("sem product.kind e com merchandise.kind 'C' (executável antigo): grava 'C'", async () => {
+    mockState.catalogExists = true
+    const res = await post('k-kind-fallback-C', withKind({}, { nameBrand: 'ACME', kind: 'C' }))
+    expect(res.status).toBe(200)
+    expect(productWrite('INSERT')!.params?.[2]).toBe('C')
+  })
+
+  it.each(['S', 'A', 'c', 'X'])("kind '%s': 422 KIND_NOT_ALLOWED sem catálogo nem transação", async (kind) => {
+    const res = await post(`k-kind-refuse-${kind}`, withKind({ kind }))
+    expect(res.status).toBe(422)
+    expect(res.body.code).toBe('KIND_NOT_ALLOWED')
+    expect(mockState.connSeq).toBe(0)
+    expect(mockEvents.some(e => /GET_LOCK|INSERT INTO setes_central|tb_institution_has_/.test(e.sql ?? ''))).toBe(false)
+  })
+
+  it('o Swagger do /merchandise documenta product.kind como P, M e C', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { swaggerSpec } = require('@shared/swagger/swagger-config')
+    const kindProp = swaggerSpec.paths['/merchandise/sincronize'].post
+      .requestBody.content['application/json'].schema.properties.product.properties.kind
+    expect(kindProp.enum).toEqual(['P', 'M', 'C'])
   })
 })

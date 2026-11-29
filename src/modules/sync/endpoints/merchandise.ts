@@ -10,6 +10,9 @@ import { snFlag, legacyChar } from '@shared/validation'
 
 const router = Router()
 
+/** Naturezas de mercadoria aceitas (D2 + ERP-DESKTOP-SINCRONIZADOR#8). */
+const MERCHANDISE_KINDS: readonly string[] = ['P', 'M', 'C']
+
 /**
  * Produto — ID LOCAL ✅ (MAPA_INDEXACAO #5): PRO_CODIGO do Firebird É o id
  * nas TRÊS tabelas do schema do cliente (tb_product / tb_merchandise /
@@ -28,11 +31,13 @@ const router = Router()
  * CATEGORY_NOT_SYNCED (o Sincronizador reenvia no próximo ciclo).
  * SALDO NÃO PASSA AQUI: quantity/minimum pertencem ao /stock-balance —
  * o INSERT abre com 0 e o UPDATE não toca nesses campos.
- * NATUREZA (D2 — prompt_notas_mercadoria_servico.md, 2026-07-26): este
- * endpoint só aceita mercadoria — product.kind 'P'/'M' (fallback de
+ * NATUREZA (D2 — prompt_notas_mercadoria_servico.md, 2026-07-26, revista
+ * pela ERP-DESKTOP-SINCRONIZADOR#8 em 2026-11-29): este endpoint só aceita
+ * mercadoria — product.kind 'P' (acabado), 'M' (matéria-prima) ou 'C'
+ * (consumo: segue o caminho do M e continua 'C' na web) (fallback de
  * transição: merchandise.kind legado); 'S' ou desconhecido = 422
  * KIND_NOT_ALLOWED (serviço usa o /service/sincronize; 'A' aposentado).
- * O kind é gravado em tb_product.kind.
+ * O kind é gravado em tb_product.kind como veio.
  * deleted='S' = soft delete nas três linhas (D2). Contrato JSON limpo
  * camelCase em blocos {product, merchandise, stock} espelhando as tabelas
  * (D15 — o Delphi se adapta). Contrato: CONTRATOS_SYNC.md.
@@ -121,7 +126,8 @@ export const merchandiseBody = z.object({
  *       local — inexistente = 409 CATEGORY_NOT_SYNCED (reenvio no próximo
  *       ciclo). quantity/minimum do estoque NÃO passam aqui (vêm do
  *       /stock-balance). deleted='S' = soft delete nas três linhas.
- *       Natureza (D2): product.kind 'P'/'M' (gravado em tb_product.kind);
+ *       Natureza (D2 + ERP-DESKTOP-SINCRONIZADOR#8): product.kind 'P'/'M'/'C'
+ *       (gravado em tb_product.kind como veio; 'C' = consumo, mercadoria);
  *       'S'/'A' = 422 KIND_NOT_ALLOWED (serviço usa /service/sincronize).
  *     tags: [Sincronização]
  *     security: [{ ApiKeyAuth: [] }]
@@ -139,7 +145,7 @@ export const merchandiseBody = z.object({
  *                 type: object
  *                 required: [description, categoryId]
  *                 properties:
- *                   kind: { type: string, enum: [P, M], example: "P", description: Natureza (PRO_TIPO) — serviço usa /service }
+ *                   kind: { type: string, enum: [P, M, C], example: "P", description: "Natureza (PRO_TIPO): P acabado, M matéria-prima, C consumo — serviço usa /service" }
  *                   description: { type: string, example: "REFRIGERANTE COLA 2L" }
  *                   categoryId: { type: integer, example: 12 }
  *                   identifier: { type: string, example: "7891234" }
@@ -190,7 +196,7 @@ export const merchandiseBody = z.object({
  *       401: { description: "X-Api-Key inexistente ou ausente (SYNC_KEY_INVALID / SYNC_KEY_MISSING)" }
  *       403: { description: "Chave existente e INATIVA (SYNC_KEY_INACTIVE — D-SY13)" }
  *       409: { description: "CATEGORY_NOT_SYNCED (categoria ainda não sincronizada) ou RESOURCE_BUSY (trava do catálogo central ocupada por mais de 10 s) — reenviar depois" }
- *       422: { description: KIND_NOT_ALLOWED — kind 'S' (usa /service) ou 'A' (aposentado) }
+ *       422: { description: "KIND_NOT_ALLOWED — kind fora de P/M/C: 'S' (usa /service), 'A' (aposentado) ou desconhecido" }
  *       500: { description: Erro ao processar }
  */
 /**
@@ -245,14 +251,16 @@ router.post('/merchandise/sincronize', async (req: Request, res: Response) => {
     const { id, deleted, product, merchandise, stock } = parsed.data
     const { institutionId, schemaName } = req.syncClient!
 
-    // Natureza (D2): 'P'/'M' passam; 'S' vai para o /service; 'A' aposentado.
+    // Natureza (D2 + ERP-DESKTOP-SINCRONIZADOR#8): 'P'/'M'/'C' passam e são
+    // gravados como vieram ('C' = consumo, segue o caminho do M); 'S' vai
+    // para o /service; 'A' aposentado.
     // Fallback de transição: executáveis antigos mandam o PRO_TIPO só em
     // merchandise.kind — usa-o quando product.kind não veio ('' conta como
     // ausente; PRO_TIPO null → 'P', decisão Valdo 2026-08-01).
     const kind = product.kind || merchandise.kind || 'P'
-    if (kind !== 'P' && kind !== 'M') {
+    if (!MERCHANDISE_KINDS.includes(kind)) {
       throw new HttpError(422, `kind '${kind}' não é aceito no /merchandise`,
-        [{ field: 'product.kind', message: "serviço ('S') usa o /service/sincronize; 'A' está aposentado" }],
+        [{ field: 'product.kind', message: "aceitos: 'P', 'M' e 'C'; serviço ('S') usa o /service/sincronize; 'A' está aposentado" }],
         'KIND_NOT_ALLOWED')
     }
 

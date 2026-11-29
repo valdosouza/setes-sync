@@ -46,7 +46,7 @@ const serviceBody = z.object({
  *       do Firebird e kind='S' (decisão D2 — serviço não tem tb_merchandise
  *       nem tb_stock). Categoria por id local — inexistente = 409
  *       CATEGORY_NOT_SYNCED (reenvio no próximo ciclo). deleted='S' = soft
- *       delete. Mercadorias (PRO_TIPO P/M) usam o /merchandise/sincronize.
+ *       delete. Mercadorias (PRO_TIPO P/M/C) usam o /merchandise/sincronize.
  *     tags: [Sincronização]
  *     security: [{ ApiKeyAuth: [] }]
  *     requestBody:
