@@ -7,7 +7,14 @@
 
 type Ev = { conn: number; kind: string; sql?: string; params?: unknown[] }
 const mockEvents: Ev[] = []
-const mockState = { categorySynced: true, catalogExists: false, productExists: false, connSeq: 0, open: 0, maxOpen: 0 }
+// storedKind: o tb_product.kind já gravado (null = produto novo), visto pela
+// leitura cedo e dentro da transação; storedKindInTx (quando definido) troca o
+// que a transação vê — o produto gravado entre as duas leituras.
+const mockState = {
+  categorySynced: true, catalogExists: false, connSeq: 0, open: 0, maxOpen: 0,
+  storedKind: null as string | null, storedKindInTx: undefined as string | null | undefined,
+}
+const kindInTx = () => (mockState.storedKindInTx !== undefined ? mockState.storedKindInTx : mockState.storedKind)
 
 function mockConn() {
   const id = ++mockState.connSeq
@@ -21,7 +28,7 @@ function mockConn() {
       if (/SELECT id, deleted FROM setes_central/.test(sql)) return [[]]
       if (/MAX\(id\)/.test(sql)) return [[{ nextId: 10 + id }]]
       if (/FROM `[^`]+`\.tb_category/.test(sql)) return [mockState.categorySynced ? [{ id: 12 }] : []]
-      if (/SELECT id FROM tb_product/.test(sql)) return [mockState.productExists ? [{ id: 501 }] : []]
+      if (/FROM tb_product WHERE id/.test(sql)) { const k = kindInTx(); return [k ? [{ id: 501, kind: k }] : []] }
       return [[]]
     }),
     beginTransaction: jest.fn(async () => push('begin')),
@@ -43,6 +50,7 @@ jest.mock('@shared/db/connection', () => ({
       }
       if (/tb_category/.test(sql)) return [mockState.categorySynced ? [{ id: 12 }] : []]
       if (/SELECT id FROM setes_central/.test(sql)) return [mockState.catalogExists ? [{ id: 3 }] : []]
+      if (/FROM `[^`]+`\.tb_product WHERE id/.test(sql)) return [mockState.storedKind ? [{ kind: mockState.storedKind }] : []]
       return [[]]
     }),
   },
@@ -62,7 +70,8 @@ beforeEach(() => {
   mockEvents.length = 0
   mockState.categorySynced = true
   mockState.catalogExists = false
-  mockState.productExists = false
+  mockState.storedKind = null
+  mockState.storedKindInTx = undefined
   mockState.connSeq = 0
   mockState.open = 0
   mockState.maxOpen = 0
@@ -164,9 +173,9 @@ describe('/merchandise — natureza do produto (P, M e C)', () => {
     expect(insert!.params?.[2]).toBe(kind)
   })
 
-  it("produto já existente que chega como 'C': o UPDATE leva 'C'", async () => {
+  it("produto gravado como 'P' que chega como 'C': o UPDATE leva 'C' (P, M e C trocam entre si)", async () => {
     mockState.catalogExists = true
-    mockState.productExists = true
+    mockState.storedKind = 'P'
     const res = await post('k-kind-upd-C', withKind({ kind: 'C' }))
     expect(res.status).toBe(200)
     expect(productWrite('INSERT')).toBeUndefined()
@@ -196,5 +205,47 @@ describe('/merchandise — natureza do produto (P, M e C)', () => {
     const kindProp = swaggerSpec.paths['/merchandise/sincronize'].post
       .requestBody.content['application/json'].schema.properties.product.properties.kind
     expect(kindProp.enum).toEqual(['P', 'M', 'C'])
+  })
+})
+
+/**
+ * A natureza não troca pelo sync (SETES-SYNC#10, PROD.E7.P1): produto já
+ * gravado como serviço ('S') que chega pelo /merchandise é recusado com 409
+ * PRODUCT_KIND_MISMATCH. A leitura cedo recusa antes do catálogo central; a de
+ * dentro da transação é a que vale (produto gravado entre as duas leituras).
+ */
+describe('/merchandise — serviço gravado não vira mercadoria (SETES-SYNC#10)', () => {
+  const asMerchandise = { id: 501, product: { description: 'PARAFUSO 6MM', categoryId: 12, kind: 'P' },
+    merchandise: { nameBrand: 'ACME' }, stock: { namePackage: 'CAIXA', measureAbbreviation: 'UND' } }
+  const productWrites = () => mockEvents.filter(e => /^\s*(INSERT INTO|UPDATE) tb_product\b/.test(e.sql ?? ''))
+
+  it("gravado como 'S': 409 PRODUCT_KIND_MISMATCH antes do catálogo central e da transação", async () => {
+    mockState.storedKind = 'S'
+    const res = await post('k-nature-early', asMerchandise)
+    expect(res.status).toBe(409)
+    expect(res.body.code).toBe('PRODUCT_KIND_MISMATCH')
+    expect(res.body.error).toMatch(/serviço/)
+    expect(mockState.connSeq).toBe(0)
+    expect(mockEvents.some(e => /GET_LOCK|INSERT INTO setes_central|tb_institution_has_/.test(e.sql ?? ''))).toBe(false)
+    expect(productWrites()).toEqual([])
+  })
+
+  it("'S' visto só dentro da transação: 409, rollback e nada gravado em tb_product", async () => {
+    mockState.catalogExists = true
+    mockState.storedKind = null        // a leitura cedo não vê o produto
+    mockState.storedKindInTx = 'S'     // gravado como serviço antes da transação
+    const res = await post('k-nature-tx', asMerchandise)
+    expect(res.status).toBe(409)
+    expect(res.body.code).toBe('PRODUCT_KIND_MISMATCH')
+    expect(mockEvents.some(e => e.kind === 'rollback')).toBe(true)
+    expect(mockEvents.some(e => e.kind === 'commit')).toBe(false)
+    expect(productWrites()).toEqual([])
+  })
+
+  it('o Swagger do /merchandise documenta o PRODUCT_KIND_MISMATCH no 409', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { swaggerSpec } = require('@shared/swagger/swagger-config')
+    expect(swaggerSpec.paths['/merchandise/sincronize'].post.responses['409'].description)
+      .toMatch(/PRODUCT_KIND_MISMATCH/)
   })
 })

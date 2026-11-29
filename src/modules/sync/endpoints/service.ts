@@ -5,6 +5,7 @@ import { syncSuccess, syncError } from '../sync.response'
 import { HttpError } from '@shared/errors/http-error'
 import logger from '@shared/logger/logger'
 import { snFlag } from '@shared/validation'
+import { assertSameProductNature } from '../sync.product-kind'
 
 const router = Router()
 
@@ -16,6 +17,9 @@ const router = Router()
  * ID LOCAL ✅ (MAPA_INDEXACAO #5, mesmo espaço de id do /merchandise:
  * PRO_CODIGO É o id — o produto é UM só, a natureza é o kind).
  * Categoria por id local — 409 CATEGORY_NOT_SYNCED.
+ * Produto JÁ GRAVADO como mercadoria (kind P/M/C) = 409
+ * PRODUCT_KIND_MISMATCH (SETES-SYNC#10): mercadoria não vira serviço pelo
+ * sync — corrige-se no ERP Desktop (sync.product-kind.ts).
  * deleted='S' = soft delete. Contrato: CONTRATOS_SYNC.md.
  */
 const serviceProductBlock = z.object({
@@ -76,7 +80,7 @@ const serviceBody = z.object({
  *       200: { description: "{ ok, id } — id = PRO_CODIGO" }
  *       400: { description: Payload inválido }
  *       401: { description: X-Api-Key inválida ou ausente }
- *       409: { description: Categoria ainda não sincronizada — reenviar depois }
+ *       409: { description: "CATEGORY_NOT_SYNCED (categoria ainda não sincronizada — reenviar depois) ou PRODUCT_KIND_MISMATCH (produto já gravado como mercadoria — SETES-SYNC#10; não é transitório: corrigir o tipo no ERP Desktop)" }
  *       500: { description: Erro ao processar }
  */
 router.post('/service/sincronize', async (req: Request, res: Response) => {
@@ -107,9 +111,11 @@ router.post('/service/sincronize', async (req: Request, res: Response) => {
 
     // ── tb_product (PK id + tb_institution_id) — kind='S' sempre ─────────
     const [exProduct] = await conn.query<any[]>(
-      `SELECT id FROM tb_product WHERE id = ? AND tb_institution_id = ? LIMIT 1 FOR UPDATE`,
+      `SELECT id, kind FROM tb_product WHERE id = ? AND tb_institution_id = ? LIMIT 1 FOR UPDATE`,
       [id, institutionId]
     )
+    // mercadoria já gravada não vira serviço (SETES-SYNC#10)
+    assertSameProductNature(id, exProduct[0]?.kind, 'service', 'id')
     const productValues = [
       product.identifier ?? '0', product.description, product.categoryId,
       product.financialPlansId ?? null, product.promotion, product.highlights,

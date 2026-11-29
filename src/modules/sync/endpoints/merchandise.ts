@@ -4,6 +4,7 @@ import { z } from 'zod'
 import pool from '@shared/db/connection'
 import { syncSuccess, syncError } from '../sync.response'
 import { ensureAndLinkCatalogItem, CatalogItemInput } from '../sync.catalog'
+import { assertSameProductNature } from '../sync.product-kind'
 import { HttpError } from '@shared/errors/http-error'
 import logger from '@shared/logger/logger'
 import { snFlag, legacyChar } from '@shared/validation'
@@ -37,7 +38,10 @@ const MERCHANDISE_KINDS: readonly string[] = ['P', 'M', 'C']
  * (consumo: segue o caminho do M e continua 'C' na web) (fallback de
  * transição: merchandise.kind legado); 'S' ou desconhecido = 422
  * KIND_NOT_ALLOWED (serviço usa o /service/sincronize; 'A' aposentado).
- * O kind é gravado em tb_product.kind como veio.
+ * O kind é gravado em tb_product.kind como veio. Produto JÁ GRAVADO como
+ * serviço (kind 'S') = 409 PRODUCT_KIND_MISMATCH (SETES-SYNC#10): serviço
+ * não vira mercadoria pelo sync — corrige-se no ERP Desktop; a troca entre
+ * P, M e C segue livre (sync.product-kind.ts).
  * deleted='S' = soft delete nas três linhas (D2). Contrato JSON limpo
  * camelCase em blocos {product, merchandise, stock} espelhando as tabelas
  * (D15 — o Delphi se adapta). Contrato: CONTRATOS_SYNC.md.
@@ -195,7 +199,7 @@ export const merchandiseBody = z.object({
  *       400: { description: Payload inválido }
  *       401: { description: "X-Api-Key inexistente ou ausente (SYNC_KEY_INVALID / SYNC_KEY_MISSING)" }
  *       403: { description: "Chave existente e INATIVA (SYNC_KEY_INACTIVE — D-SY13)" }
- *       409: { description: "CATEGORY_NOT_SYNCED (categoria ainda não sincronizada) ou RESOURCE_BUSY (trava do catálogo central ocupada por mais de 10 s) — reenviar depois" }
+ *       409: { description: "CATEGORY_NOT_SYNCED (categoria ainda não sincronizada) ou RESOURCE_BUSY (trava do catálogo central ocupada por mais de 10 s) — reenviar depois; PRODUCT_KIND_MISMATCH (produto já gravado como serviço — SETES-SYNC#10; não é transitório: corrigir o tipo no ERP Desktop)" }
  *       422: { description: "KIND_NOT_ALLOWED — kind fora de P/M/C: 'S' (usa /service), 'A' (aposentado) ou desconhecido" }
  *       500: { description: Erro ao processar }
  */
@@ -268,6 +272,16 @@ router.post('/merchandise/sincronize', async (req: Request, res: Response) => {
     // não cria item central nem vínculo. Leitura simples — a de dentro da transação decide.
     await assertCategorySynced(pool, schemaName, institutionId, product.categoryId)
 
+    // Natureza (SETES-SYNC#10): produto já gravado como serviço não vira
+    // mercadoria. Mesma regra da categoria: leitura simples ANTES do catálogo
+    // central (a recusa não cria item central nem vínculo); a de dentro da
+    // transação decide.
+    const [storedEarly] = await pool.query<any[]>(
+      `SELECT kind FROM \`${schemaName}\`.tb_product WHERE id = ? AND tb_institution_id = ? LIMIT 1`,
+      [id, institutionId]
+    )
+    assertSameProductNature(id, storedEarly[0]?.kind, 'merchandise', 'product.kind')
+
     // Catálogos centrais (D5/D17 + D-SY10) ANTES da transação do produto: cada um
     // na sua transação curta sob a trava nomeada do catálogo (uma por vez — nunca
     // duas travas nomeadas juntas) + vínculo vivo no schema do cliente (sem attrs:
@@ -290,9 +304,11 @@ router.post('/merchandise/sincronize', async (req: Request, res: Response) => {
 
     // ── tb_product (PK id + tb_institution_id) ──────────────────────────
     const [exProduct] = await conn.query<any[]>(
-      `SELECT id FROM tb_product WHERE id = ? AND tb_institution_id = ? LIMIT 1 FOR UPDATE`,
+      `SELECT id, kind FROM tb_product WHERE id = ? AND tb_institution_id = ? LIMIT 1 FOR UPDATE`,
       [id, institutionId]
     )
+    // a conferência da natureza que VALE (SETES-SYNC#10)
+    assertSameProductNature(id, exProduct[0]?.kind, 'merchandise', 'product.kind')
     const productValues = [
       product.identifier ?? '0', product.description, product.categoryId,
       product.financialPlansId ?? null, product.promotion, product.highlights,
