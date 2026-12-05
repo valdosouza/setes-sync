@@ -6,15 +6,46 @@ import { ensureCatalogItem, upsertCatalogLink } from '../sync.catalog'
 import { HttpError } from '@shared/errors/http-error'
 import logger from '@shared/logger/logger'
 import { snFlag } from '@shared/validation'
+import { PoolConnection } from 'mysql2/promise'
 
 const router = Router()
+
+/**
+ * SETES-SYNC#12 — no REUSO da linha central, completa o código da NF-e só quando
+ * ela está vazia (nula ou só espaços); nunca troca um código existente. Corre na
+ * transação de quem chama, com a linha já travada pelo dedupe (FOR UPDATE).
+ * Se a central já tem OUTRO código, ele fica e o log avisa (o código vale para
+ * todos os clientes da mesma descrição: a divergência só se vê aqui).
+ */
+export async function completeEmptyNfceCode(
+  conn: Pick<PoolConnection, 'query'>, id: number, idNfce: string, description: string
+): Promise<void> {
+  const [result] = await conn.query<any>(
+    `UPDATE setes_central.tb_payment_types SET id_nfce = ?, updated_at = NOW()
+     WHERE id = ? AND (id_nfce IS NULL OR TRIM(id_nfce) = '')`,
+    [idNfce, id]
+  )
+  if (Number(result?.affectedRows ?? 0) > 0) return
+
+  const [rows] = await conn.query<any[]>(
+    'SELECT id_nfce FROM setes_central.tb_payment_types WHERE id = ?', [id])
+  const stored = rows[0]?.id_nfce ?? null
+  if (stored !== null && String(stored).trim() !== idNfce) {
+    logger.warn('Forma de pagamento: o código da NF-e que veio difere do gravado na central — ' +
+      'fica o da central (SETES-SYNC#12: um código para todos; acertar pela tela do catálogo)',
+      { id, description, stored, received: idNfce })
+  }
+}
 
 /**
  * Forma de Pagamento — catálogo CENTRAL (D5): dedupe por descrição (D17) em
  * setes_central.tb_payment_types + vínculo tb_institution_has_payment_types
  * no schema do cliente, COM atributos próprios (enable, app_mobile, tef...).
- * Id local do Firebird é DESCARTADO (MAPA_INDEXACAO). id_nfce entra só na
- * CRIAÇÃO da linha central (reuso nunca sobrescreve o catálogo dos outros).
+ * Id local do Firebird é DESCARTADO (MAPA_INDEXACAO). id_nfce entra na
+ * CRIAÇÃO da linha central e, no REUSO, só COMPLETA a central vazia — um
+ * código que já existe nunca é trocado (SETES-SYNC#12, "Um para todos": o
+ * código é um só para todos os clientes da mesma descrição); código diferente
+ * do gravado fica o da central, com aviso no log.
  * Atributo AUSENTE no payload não entra no upsert do vínculo — configuração
  * já feita pelo cliente na web não é clobberada. Soft delete (D2):
  * deleted='S' desabilita o vínculo (enable='N'); a linha central fica.
@@ -45,8 +76,9 @@ const paymentTypeBody = z.object({
  *     description: >-
  *       Dedupe por descrição em setes_central.tb_payment_types (D5/D17) e
  *       vínculo em tb_institution_has_payment_types do schema do cliente
- *       (resolvido pela X-Api-Key). idNfce só é gravado na CRIAÇÃO da linha
- *       central. Atributos do vínculo (enable, appMobile, tef...) só são
+ *       (resolvido pela X-Api-Key). idNfce é gravado na CRIAÇÃO da linha
+ *       central e, no reuso, só quando a central está vazia (nunca troca um
+ *       código existente; SETES-SYNC#12). Atributos do vínculo (enable, appMobile, tef...) só são
  *       atualizados quando presentes no payload. deleted='S' desabilita o
  *       vínculo (enable='N'); a linha central fica.
  *     tags: [Sincronização]
@@ -60,7 +92,7 @@ const paymentTypeBody = z.object({
  *             required: [description]
  *             properties:
  *               description: { type: string, example: "CARTAO CREDITO" }
- *               idNfce: { type: string, example: "03", description: "Código NFC-e (2 dígitos) — usado só na criação" }
+ *               idNfce: { type: string, example: "03", description: "Código da NF-e/NFC-e (2 dígitos) — na criação, e no reuso só se a central estiver vazia" }
  *               enable: { type: string, enum: [S, N] }
  *               appMobile: { type: string, enum: [S, N] }
  *               blockForCustomerBlocked: { type: string, enum: [S, N] }
@@ -90,8 +122,9 @@ router.post('/payment-type/sincronize', async (req: Request, res: Response) => {
     const { institutionId, schemaName } = req.syncClient!
 
     await conn.beginTransaction()
-    const { id } = await ensureCatalogItem(conn, 'tb_payment_types',
+    const { id, reused } = await ensureCatalogItem(conn, 'tb_payment_types',
       { description, extras: { id_nfce: idNfce ?? null } })
+    if (reused && idNfce !== undefined) await completeEmptyNfceCode(conn, id, idNfce, description)
 
     // Atributos do VÍNCULO: só o que veio no payload (não clobbera config web)
     const attrs: Record<string, string | number> = {}
