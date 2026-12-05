@@ -13,6 +13,9 @@ const mockEvents: Ev[] = []
 const mockState = {
   categorySynced: true, catalogExists: false, connSeq: 0, open: 0, maxOpen: 0,
   storedKind: null as string | null, storedKindInTx: undefined as string | null | undefined,
+  // PROD.E8.P1: o nível 1 já gravado (null = não há) e o GTIN já com outro nível vivo (null = livre)
+  tradeUnit: null as Record<string, unknown> | null,
+  gtinTakenBy: null as Record<string, unknown> | null,
 }
 const kindInTx = () => (mockState.storedKindInTx !== undefined ? mockState.storedKindInTx : mockState.storedKind)
 
@@ -29,6 +32,8 @@ function mockConn() {
       if (/MAX\(id\)/.test(sql)) return [[{ nextId: 10 + id }]]
       if (/FROM `[^`]+`\.tb_category/.test(sql)) return [mockState.categorySynced ? [{ id: 12 }] : []]
       if (/FROM tb_product WHERE id/.test(sql)) { const k = kindInTx(); return [k ? [{ id: 501, kind: k }] : []] }
+      if (/FROM tb_merchandise_trade_unit[\s\S]*live_gtin/.test(sql)) return [mockState.gtinTakenBy ? [mockState.gtinTakenBy] : []]
+      if (/FROM tb_merchandise_trade_unit[\s\S]*level = 1/.test(sql)) return [mockState.tradeUnit ? [mockState.tradeUnit] : []]
       return [[]]
     }),
     beginTransaction: jest.fn(async () => push('begin')),
@@ -72,6 +77,8 @@ beforeEach(() => {
   mockState.catalogExists = false
   mockState.storedKind = null
   mockState.storedKindInTx = undefined
+  mockState.tradeUnit = null
+  mockState.gtinTakenBy = null
   mockState.connSeq = 0
   mockState.open = 0
   mockState.maxOpen = 0
@@ -247,5 +254,93 @@ describe('/merchandise — serviço gravado não vira mercadoria (SETES-SYNC#10)
     const { swaggerSpec } = require('@shared/swagger/swagger-config')
     expect(swaggerSpec.paths['/merchandise/sincronize'].post.responses['409'].description)
       .toMatch(/PRODUCT_KIND_MISMATCH/)
+  })
+})
+
+/**
+ * Nível 1 da unidade de venda (SETES-SYNC#11, setes-sync:PROD.E8.P1): o /merchandise grava o nível 1 de
+ * tb_merchandise_trade_unit com a medida resolvida, fator 1 e o GTIN só quando o codebar é válido; não toca
+ * outros níveis nem as designações de tb_merchandise. Com o catálogo existente o mock resolve a medida no id 3.
+ */
+describe('/merchandise — nível 1 da unidade de venda (SETES-SYNC#11)', () => {
+  const GTIN = '7891234567895'
+  const tuSql = () => mockEvents.filter(e => /tb_merchandise_trade_unit/.test(e.sql ?? ''))
+  const tuWrites = () => tuSql().filter(e => /^\s*(INSERT|UPDATE)/.test(e.sql ?? ''))
+  const commitIdx = () => mockEvents.findIndex(e => e.kind === 'commit')
+
+  beforeEach(() => { mockState.catalogExists = true })
+
+  it('a) produto novo: INSERT do nível 1 com a medida, fator 1, embalagem NULL e o GTIN, antes do commit', async () => {
+    const res = await post('k-tu-a', body({ measureAbbreviation: 'UNT', codebar: GTIN }))
+    expect(res.status).toBe(200)
+    const w = tuWrites()
+    expect(w).toHaveLength(1)
+    expect(w[0].sql).toMatch(/INSERT INTO tb_merchandise_trade_unit/)
+    expect(w[0].sql).toMatch(/VALUES \(\?, \?, 1, \?, NULL, 1, \?, NOW\(\), NOW\(\), \?\)/)
+    expect(w[0].params).toEqual([7, 501, 3, GTIN, 'N'])
+    expect(mockEvents.indexOf(w[0])).toBeLessThan(commitIdx())
+  })
+
+  it.each([
+    ['DV errado', '7891234567894'],
+    ['prefixo 2 (balança/uso interno)', '2000000000008'],
+    ['ausente', undefined],
+  ])('b) código %s: o nível 1 nasce sem GTIN', async (_label, codebar) => {
+    const res = await post('k-tu-b', body({ measureAbbreviation: 'UNT', ...(codebar ? { codebar } : {}) }))
+    expect(res.status).toBe(200)
+    const w = tuWrites()
+    expect(w).toHaveLength(1)
+    expect(w[0].params).toEqual([7, 501, 3, null, 'N'])
+  })
+
+  it('c) nível 1 digitado com outra medida: UPDATE só do nível 1, sem outros níveis nem designações', async () => {
+    mockState.tradeUnit = { tb_measure_id: 9, factor: '1.000000', gtin: null, deleted: 'N' }
+    const res = await post('k-tu-c', body({ measureAbbreviation: 'UNT', codebar: GTIN }))
+    expect(res.status).toBe(200)
+    const w = tuWrites()
+    expect(w).toHaveLength(1)
+    expect(w[0].sql).toMatch(/UPDATE tb_merchandise_trade_unit\s+SET tb_measure_id = \?, factor = 1, gtin = \?, deleted = \?/)
+    expect(w[0].params).toEqual([3, GTIN, 'N', 7, 501])
+    for (const e of tuSql()) expect(e.sql).toMatch(/level = 1/)
+    expect(mockEvents.some(e => /taxable_trade_level|default_sale_trade_level/.test(e.sql ?? ''))).toBe(false)
+  })
+
+  it('d) nível 1 igual ao que chega: nenhuma escrita (guarda)', async () => {
+    mockState.tradeUnit = { tb_measure_id: 3, factor: '1.000000', gtin: GTIN, deleted: 'N' }
+    const res = await post('k-tu-d', body({ measureAbbreviation: 'UNT', codebar: GTIN }))
+    expect(res.status).toBe(200)
+    expect(tuWrites()).toEqual([])
+  })
+
+  it('e) GTIN já com outro produto: o nível 1 nasce sem GTIN e o log avisa', async () => {
+    mockState.gtinTakenBy = { tb_merchandise_id: 777, level: 1 }
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const res = await post('k-tu-e', body({ measureAbbreviation: 'UNT', codebar: GTIN }))
+    expect(res.status).toBe(200)
+    const taken = tuSql().find(e => /live_gtin/.test(e.sql ?? ''))
+    expect(taken?.params).toEqual([7, '0' + GTIN, 501])
+    const w = tuWrites()
+    expect(w).toHaveLength(1)
+    expect(w[0].params).toEqual([7, 501, 3, null, 'N'])
+    expect(warn.mock.calls.some(c => /GTIN já está com outro produto/.test(String(c[0])))).toBe(true)
+  })
+
+  it("f) produto excluído: o nível 1 vai com deleted 'S', sem conferir o GTIN ocupado", async () => {
+    mockState.tradeUnit = { tb_measure_id: 3, factor: '1.000000', gtin: GTIN, deleted: 'N' }
+    const res = await post('k-tu-f', { ...body({ measureAbbreviation: 'UNT', codebar: GTIN }), deleted: 'S' })
+    expect(res.status).toBe(200)
+    expect(tuSql().some(e => /live_gtin/.test(e.sql ?? ''))).toBe(false)
+    const w = tuWrites()
+    expect(w).toHaveLength(1)
+    expect(w[0].params).toEqual([3, GTIN, 'S', 7, 501])
+  })
+
+  it('g) recusas que já existem (categoria fora de ordem, produto gravado como serviço): nada em tb_merchandise_trade_unit (guarda)', async () => {
+    mockState.categorySynced = false
+    expect((await post('k-tu-g1', body({ measureAbbreviation: 'UNT', codebar: GTIN }))).status).toBe(409)
+    mockState.categorySynced = true
+    mockState.storedKind = 'S'
+    expect((await post('k-tu-g2', body({ measureAbbreviation: 'UNT', codebar: GTIN }))).status).toBe(409)
+    expect(tuSql()).toEqual([])
   })
 })

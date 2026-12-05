@@ -5,6 +5,7 @@ import pool from '@shared/db/connection'
 import { syncSuccess, syncError } from '../sync.response'
 import { ensureAndLinkCatalogItem, CatalogItemInput } from '../sync.catalog'
 import { assertSameProductNature } from '../sync.product-kind'
+import { writeBaseTradeUnit } from '../sync.trade-unit'
 import { HttpError } from '@shared/errors/http-error'
 import logger from '@shared/logger/logger'
 import { snFlag, legacyChar } from '@shared/validation'
@@ -42,7 +43,13 @@ const MERCHANDISE_KINDS: readonly string[] = ['P', 'M', 'C']
  * serviço (kind 'S') = 409 PRODUCT_KIND_MISMATCH (SETES-SYNC#10): serviço
  * não vira mercadoria pelo sync — corrige-se no ERP Desktop; a troca entre
  * P, M e C segue livre (sync.product-kind.ts).
- * deleted='S' = soft delete nas três linhas (D2). Contrato JSON limpo
+ * UNIDADE DE VENDA (SETES-SYNC#11, setes-sync:PROD.E8.P1): o nível 1 de
+ * tb_merchandise_trade_unit (o que a NF-e lê; tb_stock não) segue a medida
+ * da origem, fator 1, GTIN só quando o codebar passa no DV GS1 e não tem
+ * prefixo 2; GTIN já de outro produto = nível sem GTIN, com aviso. Outros
+ * níveis e as designações de tb_merchandise não são tocados
+ * (sync.trade-unit.ts).
+ * deleted='S' = soft delete nas três linhas e no nível 1 (D2). Contrato JSON limpo
  * camelCase em blocos {product, merchandise, stock} espelhando as tabelas
  * (D15 — o Delphi se adapta). Contrato: CONTRATOS_SYNC.md.
  */
@@ -130,6 +137,10 @@ export const merchandiseBody = z.object({
  *       local — inexistente = 409 CATEGORY_NOT_SYNCED (reenvio no próximo
  *       ciclo). quantity/minimum do estoque NÃO passam aqui (vêm do
  *       /stock-balance). deleted='S' = soft delete nas três linhas.
+ *       Unidade de venda (SETES-SYNC#11): grava o nível 1 de
+ *       tb_merchandise_trade_unit com a medida recebida, fator 1 e o GTIN
+ *       só quando o codebar é válido (DV GS1, sem prefixo 2, livre no
+ *       estabelecimento); não toca outros níveis nem as designações.
  *       Natureza (D2 + ERP-DESKTOP-SINCRONIZADOR#8): product.kind 'P'/'M'/'C'
  *       (gravado em tb_product.kind como veio; 'C' = consumo, mercadoria);
  *       'S'/'A' = 422 KIND_NOT_ALLOWED (serviço usa /service/sincronize).
@@ -402,6 +413,10 @@ router.post('/merchandise/sincronize', async (req: Request, res: Response) => {
         [institutionId, id, ...stockValues]
       )
     }
+
+    // ── tb_merchandise_trade_unit, só o NÍVEL 1 (SETES-SYNC#11) ──────────
+    // A unidade que a NF-e lê: a medida da origem, fator 1, GTIN só válido.
+    await writeBaseTradeUnit(conn, institutionId, id, measureId, stock.codebar, deleted)
 
     await conn.commit()
     inTransaction = false
