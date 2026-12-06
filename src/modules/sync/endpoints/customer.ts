@@ -10,6 +10,7 @@ import { ensureCatalogItem, upsertCatalogLink } from '../sync.catalog'
 import { HttpError } from '@shared/errors/http-error'
 import logger from '@shared/logger/logger'
 import { snFlag } from '@shared/validation'
+import { checkIndIeDest, checkCustomerTaxRegime, buildEntityTaxUpsert } from '../sync.entity-tax'
 
 const router = Router()
 
@@ -42,6 +43,11 @@ async function findRoleIdByDocument(
  * não sincronizados ainda → 409 de reenvio. Campos fiscais do cliente
  * (consumer/by_pass_st/ISS/envio de NF-e) vão em tb_entity_tax (Rodada 4
  * da Fase 3). Contrato: CONTRATOS_SYNC.md.
+ *
+ * Bloco fiscal (ENT.E7.P1): indicador de IE só 1, 2 ou 9 e regime só da lista
+ * de CRT da web, ou 400 com código próprio (sync.entity-tax.ts); chave ausente
+ * não mexe na coluna gravada; e nada é gravado quando a entidade é o próprio
+ * estabelecimento (o regime do emitente não vem pelo cliente).
  */
 const customerBody = z.object({
   salesmanDocument:       z.string().trim().min(11).max(18).optional(),
@@ -55,9 +61,9 @@ const customerBody = z.object({
 
 const entityTaxBody = z.object({
   consumer:               snFlag(),
-  taxRegime:              z.string().max(100).nullable().optional(),
+  taxRegime:              z.string().nullable().optional(),   // domínio: checkCustomerTaxRegime
   byPassSt:               snFlag(),
-  indIeDest:              z.string().max(1).nullable().optional(),
+  indIeDest:              z.string().nullable().optional(),   // domínio: checkIndIeDest
   issExigibilidade:       z.string().max(2).nullable().optional(),
   issProcessNr:           z.string().max(25).nullable().optional(),
   issRetido:              snFlag(),
@@ -77,11 +83,15 @@ const entityTaxBody = z.object({
  *       (fiscal por relação comercial). Vendedor/transportador por
  *       DOCUMENTO — 409 SALESMAN_NOT_SYNCED/CARRIER_NOT_SYNCED se ainda não
  *       sincronizados. Devolve externalCode quando personType='N'.
+ *       Bloco entityTax (ENT.E7.P1): indIeDest só 1, 2 ou 9 (400
+ *       ENTITY_TAX_IND_IE_DEST_INVALID); taxRegime só da lista de CRT da web
+ *       ou nulo (400 ENTITY_TAX_REGIME_INVALID); chave ausente não altera a
+ *       coluna gravada; não grava quando a entidade é o próprio estabelecimento.
  *     tags: [Sincronização]
  *     security: [{ ApiKeyAuth: [] }]
  *     responses:
  *       200: { description: "{ ok, id, externalCode?, clearExternalCode? } — id = entity.id" }
- *       400: { description: Payload inválido }
+ *       400: { description: "Payload inválido; ENTITY_TAX_IND_IE_DEST_INVALID; ENTITY_TAX_REGIME_INVALID" }
  *       401: { description: X-Api-Key inválida ou ausente }
  *       404: { description: externalCode desconhecido }
  *       409: { description: Referência ainda não sincronizada — reenviar }
@@ -107,6 +117,9 @@ router.post('/customer/sincronize', async (req: Request, res: Response) => {
     }
     const cust = custParsed.data
     const tax  = taxParsed.data
+    // Domínio do bloco fiscal antes da transação: recusado, nada do cliente é gravado.
+    const indIeDest = checkIndIeDest(tax.indIeDest)
+    const taxRegime = checkCustomerTaxRegime(tax.taxRegime)
     const hasTax = req.body.entityTax !== undefined
     const deleted: 'S' | 'N' = req.body.deleted === 'S' ? 'S' : 'N'
     const { institutionId, schemaName } = req.syncClient!
@@ -184,27 +197,28 @@ router.post('/customer/sincronize', async (req: Request, res: Response) => {
        cust.creditValue ?? null, paymentTypeId, cust.multiplier, cust.active, deleted]
     )
 
-    // 5. Fiscal por relação comercial (tb_entity_tax) — só se o bloco veio
-    if (hasTax) {
-      await conn.query(
-        `INSERT INTO tb_entity_tax
-           (id, tb_institution_id, consumer, tax_regime, by_pass_st, ind_ie_dest,
-            iss_exigibilidade, iss_process_nr, iss_retido, iss_ind_inc_fiscal,
-            auto_send_invoice, auto_send_invoice_just_xml, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
-         ON DUPLICATE KEY UPDATE
-           consumer = VALUES(consumer), tax_regime = VALUES(tax_regime),
-           by_pass_st = VALUES(by_pass_st), ind_ie_dest = VALUES(ind_ie_dest),
-           iss_exigibilidade = VALUES(iss_exigibilidade), iss_process_nr = VALUES(iss_process_nr),
-           iss_retido = VALUES(iss_retido), iss_ind_inc_fiscal = VALUES(iss_ind_inc_fiscal),
-           auto_send_invoice = VALUES(auto_send_invoice),
-           auto_send_invoice_just_xml = VALUES(auto_send_invoice_just_xml),
-           deleted = 'N', updated_at = NOW()`,
-        [entityId, institutionId, tax.consumer ?? 'N', tax.taxRegime ?? null,
-         tax.byPassSt ?? 'N', tax.indIeDest ?? null, tax.issExigibilidade ?? null,
-         tax.issProcessNr ?? null, tax.issRetido ?? 'N', tax.issIndIncFiscal ?? 'N',
-         tax.autoSendInvoice ?? 'N', tax.autoSendInvoiceJustXml ?? 'N']
-      )
+    // 5. Fiscal por relação comercial (tb_entity_tax) — só se o bloco veio.
+    //    Chave ausente fica fora do UPDATE (não mexe na coluna gravada).
+    //    Entidade = o próprio estabelecimento (tb_institution.id É a entity id):
+    //    a linha fiscal é a do emitente e não se regrava pelo cliente.
+    if (hasTax && entityId === institutionId) {
+      logger.warn(
+        `Cliente é o próprio estabelecimento — bloco fiscal não gravado`,
+        { entityId, institutionId })
+    } else if (hasTax) {
+      const { sql, params } = buildEntityTaxUpsert(entityId, institutionId, [
+        { column: 'consumer',                   value: tax.consumer,               fallback: 'N' },
+        { column: 'tax_regime',                 value: taxRegime,                  fallback: null },
+        { column: 'by_pass_st',                 value: tax.byPassSt,               fallback: 'N' },
+        { column: 'ind_ie_dest',                value: indIeDest,                  fallback: null },
+        { column: 'iss_exigibilidade',          value: tax.issExigibilidade,       fallback: null },
+        { column: 'iss_process_nr',             value: tax.issProcessNr,           fallback: null },
+        { column: 'iss_retido',                 value: tax.issRetido,              fallback: 'N' },
+        { column: 'iss_ind_inc_fiscal',         value: tax.issIndIncFiscal,        fallback: 'N' },
+        { column: 'auto_send_invoice',          value: tax.autoSendInvoice,        fallback: 'N' },
+        { column: 'auto_send_invoice_just_xml', value: tax.autoSendInvoiceJustXml, fallback: 'N' },
+      ])
+      await conn.query(sql, params)
     }
 
     await conn.commit()
