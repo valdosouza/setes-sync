@@ -77,27 +77,41 @@ router.post('/user/sincronize', async (req: Request, res: Response) => {
       [entityId]
     )
     if (!users.length) {
+      // password e activation_key ficam no padrão NULL sem ser citados: a conta
+      // setes_sync não tem privilégio nessas colunas (ENT.E8.P1, D-AU28).
       await conn.query(
         `INSERT INTO setes_central.tb_user
-           (id, password, active, activation_key, created_at, updated_at, deleted)
-         VALUES (?, NULL, 'N', NULL, NOW(), NOW(), 'N')`,
+           (id, active, created_at, updated_at, deleted)
+         VALUES (?, 'N', NOW(), NOW(), 'N')`,
         [entityId]
       )
     }
 
-    // Vínculo institution×user: kind='SYNC' na criação; num vínculo
-    // pré-existente de usuário web real (kind <> 'SYNC') o sync não mexe
-    // em active/deleted (decisão 4).
-    await conn.query(
-      `INSERT INTO setes_central.tb_institution_has_user
-         (tb_institution_id, tb_user_id, kind, active, created_at, updated_at, deleted)
-       VALUES (?, ?, 'SYNC', ?, NOW(), NOW(), ?)
-       ON DUPLICATE KEY UPDATE
-         active  = IF(kind = 'SYNC', VALUES(active),  active),
-         deleted = IF(kind = 'SYNC', VALUES(deleted), deleted),
-         updated_at = NOW()`,
-      [institutionId, entityId, userParsed.data.active, deleted]
+    // Vínculo institution×user (D-AU28): o sync só ESCREVE em linha kind='SYNC'.
+    // A linha é lida antes: num vínculo de usuário web real (kind <> 'SYNC')
+    // nada é escrito — nem updated_at (decisão 4). O gatilho de lista positiva
+    // da janela da A2 (D-AU27) recusa qualquer escrita da conta do sync fora
+    // de linha SYNC, inclusive um UPDATE "sem efeito".
+    const [links] = await conn.query<any[]>(
+      `SELECT kind FROM setes_central.tb_institution_has_user
+        WHERE tb_institution_id = ? AND tb_user_id = ? LIMIT 1 FOR UPDATE`,
+      [institutionId, entityId]
     )
+    if (!links.length) {
+      await conn.query(
+        `INSERT INTO setes_central.tb_institution_has_user
+           (tb_institution_id, tb_user_id, kind, active, created_at, updated_at, deleted)
+         VALUES (?, ?, 'SYNC', ?, NOW(), NOW(), ?)`,
+        [institutionId, entityId, userParsed.data.active, deleted]
+      )
+    } else if (links[0].kind === 'SYNC') {
+      await conn.query(
+        `UPDATE setes_central.tb_institution_has_user
+            SET active = ?, deleted = ?, updated_at = NOW()
+          WHERE tb_institution_id = ? AND tb_user_id = ? AND kind = 'SYNC'`,
+        [userParsed.data.active, deleted, institutionId, entityId]
+      )
+    }
 
     await conn.commit()
     res.json(syncSuccess(entityId, externalCode, clearExternalCode))
