@@ -38,12 +38,32 @@ PORT=3001
 SYNC_API_KEY=sua_chave_compartilhada_do_sincronizador_aqui
 DB_HOST=localhost
 DB_PORT=3306
-DB_USER=root
-DB_PASSWORD=senha
+DB_USER=setes_sync
+DB_PASSWORD=<senha da setes_sync>
 DB_NAME=setes_central
+# só no dev:
+DB_ADMIN_USER=<conta administrativa>
+DB_ADMIN_PASSWORD=<senha dela>
 ```
 
 ⚠️ **IMPORTANTE**: A `SYNC_API_KEY` deve ser a MESMA que está configurada no Sincronizador Delphi.
+
+### Conta do banco (ENT.E8.P1, D-AU28)
+
+O setes-sync entra no banco com conta PRÓPRIA, a `setes_sync`, com o GRANT mínimo de `ops/grants.sql`: o central por
+tabela (por coluna em `tb_user` e no vínculo), um GRANT por schema de cliente com chave de sync, nenhum DELETE.
+
+- Criar a conta e dar o GRANT: `npm run grants:apply` (ensaio, mostra o SQL) e `npm run grants:apply -- --vai`
+  (aplica, com a conta administrativa `DB_ADMIN_*`). Na produção: `-- --producao --vai`, com `DB_ADMIN_*` só no
+  ambiente do comando. Conta que já existe mantém a senha (`--trocar-senha` troca pela do `.env`).
+- **Cliente novo**: rodar o aplicador de novo depois de cadastrar a chave em `tb_sync_api_key` — sem isso o sync
+  responde 500 (acesso negado) para esse cliente.
+- O aplicador só SOMA: privilégio tirado do `ops/grants.sql` pede `REVOKE` à mão.
+- Provar: `npm run test:grants` (teste vivo, fora do `npm test`).
+- Os scripts de manutenção que apagam ou importam (`scripts/reset-institution-sync-data.ts`,
+  `scripts/import-legado-referencia.ts`, `scripts/smoke-*.ts`) rodam com a conta administrativa posta no ambiente do
+  comando (o `dotenv` não sobrescreve variável já posta), por exemplo
+  `DB_USER=<admin> DB_PASSWORD=<senha> npx tsx --require tsconfig-paths/register scripts/<script>.ts`.
 
 ---
 
@@ -242,8 +262,9 @@ kill -9 <PID>
 ### Erro: "Access denied for user 'root'@'localhost'"
 ```bash
 # Verificar .env:
-# DB_USER=root
-# DB_PASSWORD=<sua_senha>
+# DB_USER=setes_sync
+# DB_PASSWORD=<senha da setes_sync>
+# e o GRANT: npm run grants:apply (ver "Conta do banco")
 # DB_HOST=localhost
 ```
 

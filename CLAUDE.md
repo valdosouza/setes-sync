@@ -171,10 +171,15 @@ PORT=3001                                           # API port
 SYNC_API_KEY=sua_chave_compartilhada_aqui          # Shared secret with Sincronizador
 DB_HOST=localhost                                   # MySQL host
 DB_PORT=3306                                        # MySQL port
-DB_USER=root                                        # DB user
-DB_PASSWORD=password                                # DB password
+DB_USER=setes_sync                                  # DB user: conta PRÓPRIA (ENT.E8.P1, D-AU28), GRANT em ops/grants.sql
+DB_PASSWORD=<senha da setes_sync>                   # DB password
 DB_NAME=setes_central                              # Central database
+DB_ADMIN_USER=<admin>                               # SÓ NO DEV: aplicador do GRANT e limpeza dos testes vivos
+DB_ADMIN_PASSWORD=<senha>                           # SÓ NO DEV (na produção, só no ambiente do comando)
 ```
+
+Conta do banco: `npm run grants:apply` (ensaio) / `-- --vai` (aplica); cliente novo pede rodar de novo depois de
+cadastrar a chave em `tb_sync_api_key`. Prova: `npm run test:grants`. Detalhes no `SETUP.md` ("Conta do banco").
 
 ## Multi-Tenant & Database Schemas
 

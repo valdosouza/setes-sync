@@ -4,6 +4,7 @@ import {
   saveSyncEntity, syncEntityBody, stripDocumentMasks, SyncEntityInput,
   resolveSentinelRole,
 } from '@modules/sync/sync.entity'
+import { adminConnection } from '../test-setup/live-admin'
 
 /**
  * Prova os critérios de sucesso 2 e 3 do prompt da revisão
@@ -60,17 +61,26 @@ async function inTransaction<T>(fn: (conn: PoolConnection) => Promise<T>): Promi
 
 const createdEntityIds: number[] = []
 
+// A limpeza apaga de verdade (DELETE): é da conta administrativa — a do serviço (setes_sync) não tem DELETE (ENT.E8.P1).
+const leftovers: { sql: string; params: unknown[] }[] = []
+
 afterAll(async () => {
-  if (createdEntityIds.length) {
-    const ids = createdEntityIds.join(',')
-    await pool.query(`DELETE FROM setes_central.tb_address WHERE id IN (${ids})`)
-    await pool.query(`DELETE FROM setes_central.tb_entity_has_mailing WHERE tb_entity_id IN (${ids})`)
-    await pool.query(`DELETE FROM setes_central.tb_person  WHERE id IN (${ids})`)
-    await pool.query(`DELETE FROM setes_central.tb_company WHERE id IN (${ids})`)
-    await pool.query(`DELETE FROM setes_central.tb_no_doc  WHERE id IN (${ids})`)
-    await pool.query(`DELETE FROM setes_central.tb_entity  WHERE id IN (${ids})`)
+  const admin = await adminConnection()
+  try {
+    for (const l of leftovers) await admin.query(l.sql, l.params)
+    if (createdEntityIds.length) {
+      const ids = createdEntityIds.join(',')
+      await admin.query(`DELETE FROM setes_central.tb_address WHERE id IN (${ids})`)
+      await admin.query(`DELETE FROM setes_central.tb_entity_has_mailing WHERE tb_entity_id IN (${ids})`)
+      await admin.query(`DELETE FROM setes_central.tb_person  WHERE id IN (${ids})`)
+      await admin.query(`DELETE FROM setes_central.tb_company WHERE id IN (${ids})`)
+      await admin.query(`DELETE FROM setes_central.tb_no_doc  WHERE id IN (${ids})`)
+      await admin.query(`DELETE FROM setes_central.tb_entity  WHERE id IN (${ids})`)
+    }
+  } finally {
+    await admin.end()
+    await pool.end()
   }
-  await pool.end()
 })
 
 function baseInput(over: Partial<SyncEntityInput> & Pick<SyncEntityInput, 'personType'>): SyncEntityInput {
@@ -213,8 +223,8 @@ describe('motor de reindexação (sync.entity)', () => {
     expect(salesman).not.toBe(custA)
 
     createdEntityIds.push(custA, salesman)
-    await pool.query('DELETE FROM setes_setes.tb_customer WHERE id = ?', [custA])
-    await pool.query('DELETE FROM setes_setes.tb_salesman WHERE id = ?', [salesman])
+    leftovers.push({ sql: 'DELETE FROM setes_setes.tb_customer WHERE id = ?', params: [custA] })
+    leftovers.push({ sql: 'DELETE FROM setes_setes.tb_salesman WHERE id = ?', params: [salesman] })
   })
 
   it('externalCode desconhecido → 404 EXTERNAL_CODE_NOT_FOUND', async () => {
