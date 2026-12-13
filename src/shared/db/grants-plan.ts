@@ -33,14 +33,13 @@ export function assertAccounts(a: { user?: string; password?: string; adminUser?
 }
 
 /**
- * Schema de cliente aceito: `setes_` + 1..58 de [a-z0-9_], nunca `setes_central`. Conferido pela LISTA de caracteres
- * (a mesma regra do validador de schema da auth-api, PADROES §11 regra 16).
+ * Schema de cliente aceito: `setes_` + 1..58 de [a-z0-9_], nunca `setes_central`. No JS o `$` sem a flag `m` só casa no
+ * fim do texto (não antes de uma quebra de linha final, como o PCRE — PADROES §11 regra 16); o teste prova `setes_a\n`.
  */
+const TENANT_SCHEMA = /^setes_[a-z0-9_]+$/
 export function isValidTenantSchema(name: unknown): name is string {
-  if (typeof name !== 'string' || name.length < 7 || name.length > 64) return false
-  if (!name.startsWith('setes_') || name === 'setes_central') return false
-  for (const ch of name) if (!'abcdefghijklmnopqrstuvwxyz0123456789_'.includes(ch)) return false
-  return true
+  if (typeof name !== 'string' || name.length > 64 || name === 'setes_central') return false
+  return TENANT_SCHEMA.test(name)
 }
 
 /** Em GRANT de banco o `_` é curinga: escreve o nome com `\_` (o `%` não passa no validador). */
