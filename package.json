@@ -8,6 +8,8 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "test": "jest --runInBand --forceExit",
+    "test:grants": "jest --runInBand --forceExit -c jest.live.config.js",
+    "grants:apply": "tsx --require tsconfig-paths/register scripts/apply-grants.ts",
     "db:migrate": "echo 'Migrations handled by setes-api (setes_central)'",
     "test:sync:map": "tsx --require tsconfig-paths/register scripts/test-sync-cli.ts --map",
     "test:sync:create": "tsx --require tsconfig-paths/register scripts/test-sync-cli.ts --create valdo@setes.com.br 1",
@@ -47,6 +49,10 @@
   "jest": {
     "preset": "ts-jest",
     "testEnvironment": "node",
+    "testPathIgnorePatterns": [
+      "/node_modules/",
+      "\\.live\\.test\\.ts$"
+    ],
     "moduleNameMapper": {
       "^@gateway/(.*)$": "<rootDir>/src/gateway/$1",
       "^@modules/(.*)$": "<rootDir>/src/modules/$1",
