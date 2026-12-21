@@ -5,7 +5,9 @@
  * snapshot no begin e volta no rollback. Prova: seletor e peças pelo id;
  * reenvio idempotente; peça ausente apagada; 409/422/400; padrão do Simples
  * (CST 07 no logger); regime normal sem a peça; IPI sem CST sem a peça;
- * deleted='S'; duas instituições no mesmo schema sem mistura.
+ * deleted='S'; duas instituições no mesmo schema sem mistura. TRIB.E3.P1: o
+ * elo com o registro da reforma (selector.taxesIbscbsId) e a exclusão sem a
+ * peça tb_tax_rule_ibscbs.
  */
 
 type Call = { conn: number; kind: string; sql?: string; params?: unknown[] }
@@ -19,6 +21,7 @@ const mockState = {
   stateExists: true, productSynced: true, observationSynced: true,
   crt: '1' as string | null,
   missing: new Set<string>(),            // 'tabela:código' fora do catálogo central
+  taxes: new Map<string, 'S' | 'N'>(),   // registro da reforma 'id|inst' → deleted
 }
 
 function mockConn() {
@@ -38,6 +41,10 @@ function mockConn() {
       }
       if (/FROM tb_product/.test(sql)) return [mockState.productSynced ? [{ id: params[0] }] : []]
       if (/FROM tb_observation/.test(sql)) return [mockState.observationSynced ? [{ id: params[0] }] : []]
+      if (/FROM tb_taxes_ibscbs/.test(sql)) {
+        const d = mockState.taxes.get(`${params[0]}|${params[1]}`)
+        return [d ? [{ deleted: d }] : []]
+      }
       if (/FROM tb_entity_tax/.test(sql)) return [mockState.crt === null ? [] : [{ taxRegime: mockState.crt }]]
       if ((m = sql.match(/INSERT INTO (tb_tax_rule\w*)/))) {
         const table = m[1]
@@ -124,7 +131,7 @@ beforeEach(() => {
   mockStore.clear()
   Object.assign(mockState, {
     connSeq: 0, cfopExists: true, cfopWay: 'S', stateExists: true, productSynced: true,
-    observationSynced: true, crt: '1', missing: new Set<string>(),
+    observationSynced: true, crt: '1', missing: new Set<string>(), taxes: new Map<string, 'S' | 'N'>(),
   })
   jest.clearAllMocks()
 })
@@ -345,7 +352,7 @@ describe('/tax-rule/sincronize — recusas (T2)', () => {
 })
 
 describe('/tax-rule/sincronize — exclusão e instituições (T3)', () => {
-  it("deleted='S' apaga a regra e as 6 peças pelo par, sem conferir referências", async () => {
+  it("deleted='S' apaga a regra e as 5 peças pelo par, sem conferir referências nem tocar tb_tax_rule_ibscbs", async () => {
     await post(full())
     mockCalls.length = 0
     mockState.productSynced = false                       // a exclusão nunca fica presa num 409
@@ -359,7 +366,8 @@ describe('/tax-rule/sincronize — exclusão e instituições (T3)', () => {
     expect(rows('tb_tax_rule_pis_cofins', 7, 'S')).toHaveLength(2)
     const deletes = writes()
     expect(deletes.map(w => w.sql!.match(/UPDATE (\w+)/)![1])).toEqual(['tb_tax_rule', 'tb_tax_rule_icms',
-      'tb_tax_rule_icms_st', 'tb_tax_rule_ipi', 'tb_tax_rule_pis_cofins', 'tb_tax_rule_ii', 'tb_tax_rule_ibscbs'])
+      'tb_tax_rule_icms_st', 'tb_tax_rule_ipi', 'tb_tax_rule_pis_cofins', 'tb_tax_rule_ii'])
+    expect(mockCalls.some(c => /tb_tax_rule_ibscbs/.test(c.sql ?? ''))).toBe(false)
     expect(deletes.every(w => /SET deleted = 'S'/.test(w.sql!) && JSON.stringify(w.params) === '[6042,7]')).toBe(true)
     expect(mockCalls.some(c => /INSERT|FROM tb_product|setes_central/.test(c.sql ?? ''))).toBe(false)
   })
@@ -395,5 +403,79 @@ describe('/tax-rule/sincronize — exclusão e instituições (T3)', () => {
     expect(p.params).toEqual([228, 8])
     expect(o.sql).toMatch(/tb_institution_id = \?/)
     expect(o.params).toEqual([1, 8])
+  })
+})
+
+describe('/tax-rule/sincronize — elo com o registro da reforma (TRIB.E3.P1)', () => {
+  const ruleInsert = () => mockCalls.find(c => /INSERT INTO tb_tax_rule\s/.test(c.sql ?? ''))!
+  const linkOf = () => {
+    const c = ruleInsert()
+    return /tb_taxes_ibscbs_id/.test(c.sql!) ? c.params![13] : undefined
+  }
+  const taxesLookup = () => mockCalls.find(c => /FROM tb_taxes_ibscbs/.test(c.sql ?? ''))
+
+  it('com o elo para registro vivo, a regra aponta para ele (lido com LOCK IN SHARE MODE)', async () => {
+    mockState.taxes.set('3|7', 'N')
+    const res = await post(full({ selector: sel({ taxesIbscbsId: 3 }) }))
+    expect(res.status).toBe(200)
+    expect(linkOf()).toBe(3)
+    const l = taxesLookup()!
+    expect(l.sql).toMatch(/LOCK IN SHARE MODE/)
+    expect(l.params).toEqual([3, 7])
+    expect(ruleInsert().sql).toMatch(/tb_taxes_ibscbs_id = VALUES\(tb_taxes_ibscbs_id\)/)
+    expect(warn.mock.calls.some(c => /registro da reforma/.test(c[0]))).toBe(false)
+  })
+
+  it.each([['nulo', null], ['zero', 0]])('com o elo %s, a regra fica sem registro', async (_n, v) => {
+    const res = await post(full({ selector: sel({ taxesIbscbsId: v }) }))
+    expect(res.status).toBe(200)
+    expect(linkOf()).toBeNull()
+    expect(ruleInsert().sql).toMatch(/tb_taxes_ibscbs_id = VALUES/)
+    expect(taxesLookup()).toBeUndefined()
+  })
+
+  it('sem a chave, o SQL não cita a coluna (o elo gravado não muda; regra nova nasce sem registro)', async () => {
+    const res = await post(full())
+    expect(res.status).toBe(200)
+    expect(ruleInsert().sql).not.toMatch(/tb_taxes_ibscbs_id/)
+    expect(ruleInsert().params).toHaveLength(13)
+    expect(taxesLookup()).toBeUndefined()
+  })
+
+  it('elo para registro excluído grava sem registro e avisa no log (SETES-SYNC#13)', async () => {
+    mockState.taxes.set('3|7', 'S')
+    const res = await post(full({ selector: sel({ taxesIbscbsId: 3 }) }))
+    expect(res.status).toBe(200)
+    expect(linkOf()).toBeNull()
+    expect(warn.mock.calls.some(c => /registro da reforma 3 excluído na web/.test(c[0]))).toBe(true)
+  })
+
+  it('elo para registro inexistente grava sem registro e avisa no log (SETES-SYNC#19)', async () => {
+    const res = await post(full({ selector: sel({ taxesIbscbsId: 3 }) }))
+    expect(res.status).toBe(200)
+    expect(rows('tb_tax_rule')).toHaveLength(1)
+    expect(linkOf()).toBeNull()
+    expect(warn.mock.calls.some(c => /registro da reforma 3 não está na web/.test(c[0]))).toBe(true)
+  })
+
+  it('registro de outra instituição conta como inexistente', async () => {
+    mockState.taxes.set('3|8', 'N')
+    const res = await post(full({ selector: sel({ taxesIbscbsId: 3 }) }), 7)
+    expect(res.status).toBe(200)
+    expect(linkOf()).toBeNull()
+    expect(taxesLookup()!.params).toEqual([3, 7])
+  })
+
+  it('elo com id inválido = 400 sem gravar', async () => {
+    const res = await post(full({ selector: sel({ taxesIbscbsId: -1 }) }))
+    expect(res.status).toBe(400)
+    expect(mockStore.size).toBe(0)
+  })
+
+  it('registro conferido depois de produto e observação: 409 de produto não lê o registro', async () => {
+    mockState.productSynced = false
+    const res = await post(full({ selector: sel({ taxesIbscbsId: 3 }) }))
+    expect(res.status).toBe(409)
+    expect(taxesLookup()).toBeUndefined()
   })
 })

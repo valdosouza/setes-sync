@@ -25,8 +25,15 @@ const router = Router()
  * Peças: cópia consciente do savePieces do setes-api (shared/tax-rule/
  * pieces.ts), sem importar módulo dele — apaga tudo (soft) e regrava o que
  * veio; PRESENÇA = incidência; peça ausente = peça apagada. A peça de IBS/CBS
- * (tb_tax_rule_ibscbs) fica fora do contrato: o upsert não a toca (D-IB137:
- * chave ausente = não mexe); a exclusão da regra a apaga junto.
+ * (tb_tax_rule_ibscbs) fica fora do contrato: nem o upsert nem a exclusão a
+ * tocam (o setes-api:IBS.E10.P5 a remove; TRIB.E3.P1, A-TRIB7).
+ *
+ * Elo com o registro da reforma (TRIB.E3.P1, SETES-SYNC#18/#19):
+ * selector.taxesIbscbsId. Ausente = não mexe no elo gravado (o executável
+ * antigo não manda; a coluna nem entra no SQL). Nulo ou 0 = sem registro. Id
+ * = liga se o registro estiver vivo na mesma instituição (lido com LOCK IN
+ * SHARE MODE); excluído, inexistente ou de outra instituição = grava sem
+ * registro e avisa no log — nunca 409.
  *
  * Erros: 409 PRODUCT_NOT_SYNCED / OBSERVATION_NOT_SYNCED / CFOP_NOT_FOUND /
  * STATE_NOT_FOUND (dependência ainda não chegou); 422 para código fora do
@@ -67,6 +74,7 @@ export const taxRuleBody = z.object({
     cfopId:        z.preprocess(legacy, z.string().max(10).nullish()),
     stateId:       wildcardId,
     observationId: wildcardId,
+    taxesIbscbsId: wildcardId,
   }),
   icms: z.object({
     cstNr:         z.preprocess(legacy, z.string().length(2).nullish()),
@@ -210,22 +218,45 @@ export async function findInvalidCodes(
   return invalid
 }
 
-/** Upsert do seletor pela PK (id, tb_institution_id). entity/taxes ficam fora do contrato. */
-async function upsertRule(conn: PoolConnection, institutionId: number, id: number, sel: Selector): Promise<void> {
+/** O elo a gravar: undefined = a chave não veio (não mexe); null = sem registro; número = registro vivo. */
+type TaxesLink = { value: number | null | undefined; dropped?: { id: number; reason: 'deleted' | 'missing' } }
+
+/**
+ * Lê o registro da reforma com trava compartilhada (PADROES_BANCO §9 regra
+ * 14): a exclusão do registro (FOR UPDATE) espera esta transação, e vice-versa.
+ * Excluído (#13) ou inexistente/de outra instituição (#19) = sem registro.
+ */
+async function resolveTaxesLink(conn: PoolConnection, institutionId: number, sel: Selector): Promise<TaxesLink> {
+  const ref = sel.taxesIbscbsId
+  if (ref === undefined || ref === null) return { value: ref }
+  const [rows] = await conn.query<any[]>(
+    `SELECT deleted FROM tb_taxes_ibscbs WHERE id = ? AND tb_institution_id = ? LOCK IN SHARE MODE`, [ref, institutionId])
+  if (!rows.length) return { value: null, dropped: { id: ref, reason: 'missing' } }
+  if (rows[0].deleted === 'S') return { value: null, dropped: { id: ref, reason: 'deleted' } }
+  return { value: ref }
+}
+
+/** Upsert do seletor pela PK (id, tb_institution_id). entity fica fora do contrato; o elo só entra quando a chave vem. */
+async function upsertRule(
+  conn: PoolConnection, institutionId: number, id: number, sel: Selector, link: TaxesLink
+): Promise<void> {
+  const withLink = link.value !== undefined
   await conn.query(
     `INSERT INTO tb_tax_rule
        (id, tb_institution_id, tb_product_id, ncm, origin, final_consumer, simples, st,
-        purpose, direction, tb_cfop_id, tb_state_id, tb_observation_id, created_at, updated_at, deleted)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW(), 'N')
+        purpose, direction, tb_cfop_id, tb_state_id, tb_observation_id${withLink ? ', tb_taxes_ibscbs_id' : ''},
+        created_at, updated_at, deleted)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${withLink ? ', ?' : ''}, NOW(), NOW(), 'N')
      ON DUPLICATE KEY UPDATE
        tb_product_id = VALUES(tb_product_id), ncm = VALUES(ncm), origin = VALUES(origin),
        final_consumer = VALUES(final_consumer), simples = VALUES(simples), st = VALUES(st),
        purpose = VALUES(purpose), direction = VALUES(direction), tb_cfop_id = VALUES(tb_cfop_id),
-       tb_state_id = VALUES(tb_state_id), tb_observation_id = VALUES(tb_observation_id),
+       tb_state_id = VALUES(tb_state_id), tb_observation_id = VALUES(tb_observation_id),${
+         withLink ? '\n       tb_taxes_ibscbs_id = VALUES(tb_taxes_ibscbs_id),' : ''}
        deleted = 'N', updated_at = NOW()`,
     [id, institutionId, sel.productId ?? null, sel.ncm ?? null, sel.origin, sel.finalConsumer,
      sel.simples, sel.st, sel.purpose, sel.direction, sel.cfopId ?? null, sel.stateId ?? null,
-     sel.observationId ?? null])
+     sel.observationId ?? null, ...(withLink ? [link.value] : [])])
 }
 
 /** Cópia consciente do savePieces do setes-api, com a instituição na chave das peças (GRUPO.E7). */
@@ -300,8 +331,9 @@ export async function savePieces(
 }
 
 /**
- * Exclusão (deleted='S'): soft delete da regra e das 6 peças pelo par, como o
- * deleteTaxRuleCascade do setes-api. Não confere referência nem exige peça: a
+ * Exclusão (deleted='S'): soft delete da regra e das 5 peças do contrato pelo
+ * par, como o deleteTaxRuleCascade do setes-api; a peça tb_tax_rule_ibscbs não
+ * é tocada (A-TRIB7). Não confere referência nem exige peça: a
  * exclusão nunca fica presa num 409 (o 409 não volta sozinho para a fila do
  * Sincronizador). Regra que não existe = nada a apagar, 200.
  */
@@ -309,7 +341,7 @@ async function softDeleteRule(conn: PoolConnection, institutionId: number, id: n
   const [result] = await conn.query<any>(
     `UPDATE tb_tax_rule SET deleted = 'S', updated_at = NOW() WHERE id = ? AND tb_institution_id = ?`,
     [id, institutionId])
-  for (const t of [...PIECE_TABLES, 'tb_tax_rule_ibscbs']) {
+  for (const t of PIECE_TABLES) {
     await conn.query(
       `UPDATE ${t} SET deleted = 'S', updated_at = NOW() WHERE id = ? AND tb_institution_id = ?`,
       [id, institutionId])
@@ -317,10 +349,16 @@ async function softDeleteRule(conn: PoolConnection, institutionId: number, id: n
   return Number(result?.affectedRows ?? 0) > 0
 }
 
-/** Depois do commit: o que o padrão completou, o IPI ignorado e o PIS/COFINS que falta (pendência de faturamento). */
+/** Depois do commit: o que o padrão completou, o IPI ignorado, o elo descartado e o PIS/COFINS que falta (pendência de faturamento). */
 function logAfterSave(
-  id: number, regime: RegimeGroup, p: TaxRulePieces, applied: string[], ignoredIpi: { aliq: number | null } | null
+  id: number, regime: RegimeGroup, p: TaxRulePieces, applied: string[], ignoredIpi: { aliq: number | null } | null,
+  link: TaxesLink
 ): void {
+  if (link.dropped) {
+    const why = link.dropped.reason === 'deleted' ? 'excluído na web' : 'não está na web'
+    logger.warn(`Regra ${id}: registro da reforma ${link.dropped.id} ${why} — gravada sem registro`,
+      { taxRuleId: id, taxesIbscbsId: link.dropped.id, reason: link.dropped.reason })
+  }
   if (ignoredIpi) {
     logger.warn(`Regra ${id}: IPI sem CST — gravada sem a peça IPI`,
       { taxRuleId: id, ignoredIpiAliq: ignoredIpi.aliq })
@@ -345,8 +383,10 @@ function logAfterSave(
  *       Upsert em tb_tax_rule e nas peças do schema do cliente com id =
  *       TRB_CODIGO do Firebird (chave id + institution). Peça ausente = peça
  *       apagada. No Simples, PIS/COFINS ausentes são completados com CST 07
- *       (RF-NFE-95). IPI sem CST grava sem a peça. deleted='S' = soft delete
- *       da regra e das peças.
+ *       (RF-NFE-95). IPI sem CST grava sem a peça. selector.taxesIbscbsId:
+ *       ausente = não mexe no elo; nulo ou 0 = sem registro; registro
+ *       excluído ou ausente na web = sem registro, com aviso. deleted='S' =
+ *       soft delete da regra e das peças.
  *     tags: [Sincronização]
  *     security: [{ ApiKeyAuth: [] }]
  *     requestBody:
@@ -373,6 +413,7 @@ function logAfterSave(
  *                   cfopId: { type: string, example: "5102" }
  *                   stateId: { type: integer, nullable: true, description: "IBGE; 0 ou nulo = curinga" }
  *                   observationId: { type: integer, nullable: true }
+ *                   taxesIbscbsId: { type: integer, nullable: true, description: "Registro da reforma (TB_TAXES.ID); ausente = não mexe; 0 ou nulo = sem registro" }
  *               icms: { type: object, description: "cstNr, csosn, modBc, dischargeId, aliq, aliqReduction, baseReduction, deferred, deferredAliq, highlight" }
  *               icmsSt: { type: object, description: "modBcSt, propagateBaseReduction" }
  *               ipi: { type: object, description: "cst, aliq (sem cst = sem a peça)" }
@@ -422,6 +463,7 @@ router.post('/tax-rule/sincronize', async (req: Request, res: Response) => {
 
     const cfop = await assertCentralRefs(conn, selector)
     await assertLocalRefs(conn, institutionId, selector)
+    const link = await resolveTaxesLink(conn, institutionId, selector)
 
     const regime = await fetchEmitterRegime(conn, institutionId)
     const { pieces, applied } = applyTaxRuleDefaults(regime, received)
@@ -429,10 +471,10 @@ router.post('/tax-rule/sincronize', async (req: Request, res: Response) => {
     const invalid = await findInvalidCodes(conn, pieces, selector, cfop)
     if (invalid.length) throw new HttpError(422, 'Código inválido para a regra de tributação', invalid)
 
-    await upsertRule(conn, institutionId, id, selector)
+    await upsertRule(conn, institutionId, id, selector, link)
     await savePieces(conn, institutionId, id, pieces)
     await conn.commit()
-    logAfterSave(id, regime, pieces, applied, ignoredIpi)
+    logAfterSave(id, regime, pieces, applied, ignoredIpi, link)
     res.json(syncSuccess(id))
   } catch (err: any) {
     await conn.rollback()
