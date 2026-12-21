@@ -37,6 +37,7 @@ GRANT SELECT ON `setes_central`.`tb_deter_base_tax_icms_st` TO 'setes_sync'@'%';
 GRANT SELECT ON `setes_central`.`tb_tax_ipi` TO 'setes_sync'@'%';
 GRANT SELECT ON `setes_central`.`tb_tax_pis` TO 'setes_sync'@'%';
 GRANT SELECT ON `setes_central`.`tb_tax_cofins` TO 'setes_sync'@'%';
+GRANT SELECT ON `setes_central`.`tb_tax_ibscbs_classification` TO 'setes_sync'@'%';
 -- A cidade que falta nasce como marcador (address.repository).
 GRANT SELECT, INSERT ON `setes_central`.`tb_city` TO 'setes_sync'@'%';
 -- A cadeia da entidade (D3/D4/D13) e os catálogos centrais.
